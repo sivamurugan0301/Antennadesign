@@ -9,6 +9,29 @@ OUT_CSV = DATA_DIR / "cst_5p7ghz_mimo_sweep.csv"
 GAIN_DBI = 3.969
 CSV_COLUMNS = ["il", "lp", "sw", "bw_ghz", "max_s21_db", "gain_dbi", "min_s11_db", "f_res_ghz"]
 
+# ==============================================================================
+# UPDATE INPUT FILE NAMES HERE when you export new CST runs:
+# Append new S11/S21 files to keep all previous runs + new runs together,
+# or replace the list with only the files you want included.
+# ==============================================================================
+S11_FILES = [
+    DATA_DIR / "S11_DATA.txt",
+    DATA_DIR / "S11_Data1.txt",
+]
+S21_FILES = [
+    DATA_DIR / "S21_DATA.txt",
+    DATA_DIR / "S21_Data1.txt",
+]
+# Optional reciprocal / port-2 files (for reference/inspection)
+S12_FILES = [
+    DATA_DIR / "S12_DATA.txt",
+    DATA_DIR / "S12_Data1.txt",
+]
+S22_FILES = [
+    DATA_DIR / "S22_DATA.txt",
+    DATA_DIR / "S22_Data1.txt",
+]
+
 # Update il, lp, sw for each run (1..10); gain_dbi uses GAIN_DBI (3.969)
 RUNS = [
     {"run": 1, "il": 4.18, "lp": 13.06, "sw": 6.00, "gain_dbi": GAIN_DBI},
@@ -176,36 +199,94 @@ def compute_curve_metrics(
     }
 
 
+def _load_blocks_from_files(filepaths: list[Path]) -> list[dict]:
+    all_blocks: list[dict] = []
+    for path in filepaths:
+        if not path.exists():
+            raise FileNotFoundError(f"Configured input file not found: {path}")
+        blocks = load_cst_blocks(path)
+        if not blocks:
+            raise ValueError(f"No valid curves parsed from {path}")
+        for b in blocks:
+            b["source"] = path.name
+        all_blocks.extend(blocks)
+    return all_blocks
+
+
+def _has_il_lp_sw(block: dict) -> bool:
+    p = block["params"]
+    return "il" in p and "lp" in p and "sw" in p
+
+
+def _find_matching_block(blocks: list[dict], il: float, lp: float, sw: float) -> dict | None:
+    for b in blocks:
+        if not _has_il_lp_sw(b):
+            continue
+        p = b["params"]
+        if (
+            math.isclose(p["il"], il, abs_tol=1e-4)
+            and math.isclose(p["lp"], lp, abs_tol=1e-4)
+            and math.isclose(p["sw"], sw, abs_tol=1e-4)
+        ):
+            return b
+    return None
+
+
 def main() -> None:
-    s11_main = DATA_DIR / "S11_DATA.txt"
-    s21_main = DATA_DIR / "S21_DATA.txt"
-    # Optional reciprocal/port-2 files kept handy for inspection if needed
-    s12_alt = DATA_DIR / "S12_DATA.txt"
-    s22_alt = DATA_DIR / "S22_DATA.txt"
+    use_configured_files = bool(S11_FILES and S21_FILES)
 
-    use_bulk_files = s11_main.exists() and s21_main.exists()
-    s11_blocks = load_cst_blocks(s11_main) if use_bulk_files else []
-    s21_blocks = load_cst_blocks(s21_main) if use_bulk_files else []
+    rows_out: list[dict[str, float]] = []
+    skipped_runs: list[dict] = []
 
-    if use_bulk_files:
-        if not s11_blocks:
-            raise ValueError(f"No valid curves parsed from {s11_main}")
-        if not s21_blocks:
-            raise ValueError(f"No valid curves parsed from {s21_main}")
+    if use_configured_files:
+        s11_blocks = _load_blocks_from_files(S11_FILES)
+        s21_blocks = _load_blocks_from_files(S21_FILES)
 
-    rows_out = []
-    skipped_runs = []
-    for idx, item in enumerate(RUNS):
-        r = item["run"]
-        if use_bulk_files:
-            b11 = _match_block_for_run(s11_blocks, item, idx, len(RUNS))
-            b21 = _match_block_for_run(s21_blocks, item, idx, len(RUNS))
-            if b11 is None or b21 is None:
-                skipped_runs.append(item)
-                continue
-            f11, s11_db = b11["freqs"], b11["db"]
-            f21, s21_db = b21["freqs"], b21["db"]
+        if all(_has_il_lp_sw(b) for b in s11_blocks) and all(_has_il_lp_sw(b) for b in s21_blocks):
+            seen_keys: set[tuple[float, float, float]] = set()
+            for b11 in s11_blocks:
+                p = b11["params"]
+                il, lp, sw = float(p["il"]), float(p["lp"]), float(p["sw"])
+                key = (round(il, 4), round(lp, 4), round(sw, 4))
+                if key in seen_keys:
+                    continue
+                b21 = _find_matching_block(s21_blocks, il, lp, sw)
+                if b21 is None:
+                    print(f"Warning: no matching S21 block for (il={il}, lp={lp}, sw={sw}) from {b11['source']}; skipping.")
+                    continue
+                seen_keys.add(key)
+                metrics = compute_curve_metrics(b11["freqs"], b11["db"], b21["freqs"], b21["db"], f_min=5.2, f_max=6.2)
+                rows_out.append({
+                    "il": il,
+                    "lp": lp,
+                    "sw": sw,
+                    "bw_ghz": metrics["bw_ghz"],
+                    "max_s21_db": metrics["max_s21_db"],
+                    "gain_dbi": float(GAIN_DBI),
+                    "min_s11_db": metrics["min_s11_db"],
+                    "f_res_ghz": metrics["f_res_ghz"],
+                })
         else:
+            for idx, item in enumerate(RUNS):
+                b11 = _match_block_for_run(s11_blocks, item, idx, len(RUNS))
+                b21 = _match_block_for_run(s21_blocks, item, idx, len(RUNS))
+                if b11 is None or b21 is None:
+                    skipped_runs.append(item)
+                    continue
+                metrics = compute_curve_metrics(b11["freqs"], b11["db"], b21["freqs"], b21["db"], f_min=5.2, f_max=6.2)
+                rows_out.append({
+                    "il": float(item["il"]),
+                    "lp": float(item["lp"]),
+                    "sw": float(item["sw"]),
+                    "bw_ghz": metrics["bw_ghz"],
+                    "max_s21_db": metrics["max_s21_db"],
+                    "gain_dbi": float(GAIN_DBI),
+                    "min_s11_db": metrics["min_s11_db"],
+                    "f_res_ghz": metrics["f_res_ghz"],
+                })
+    else:
+        for item in RUNS:
+            r = item["run"]
             s11_file = DATA_DIR / f"s11_run{r}.txt"
             s21_file = DATA_DIR / f"s21_run{r}.txt"
             if not s11_file.exists() or not s21_file.exists():
@@ -216,25 +297,24 @@ def main() -> None:
             if not b11 or not b21:
                 skipped_runs.append(item)
                 continue
-            f11, s11_db = b11[0]["freqs"], b11[0]["db"]
-            f21, s21_db = b21[0]["freqs"], b21[0]["db"]
-
-        metrics = compute_curve_metrics(f11, s11_db, f21, s21_db, f_min=5.2, f_max=6.2)
-        rows_out.append({
-            "il": float(item["il"]),
-            "lp": float(item["lp"]),
-            "sw": float(item["sw"]),
-            "bw_ghz": metrics["bw_ghz"],
-            "max_s21_db": metrics["max_s21_db"],
-            "gain_dbi": float(GAIN_DBI),
-            "min_s11_db": metrics["min_s11_db"],
-            "f_res_ghz": metrics["f_res_ghz"],
-        })
+            metrics = compute_curve_metrics(b11[0]["freqs"], b11[0]["db"], b21[0]["freqs"], b21[0]["db"], f_min=5.2, f_max=6.2)
+            rows_out.append({
+                "il": float(item["il"]),
+                "lp": float(item["lp"]),
+                "sw": float(item["sw"]),
+                "bw_ghz": metrics["bw_ghz"],
+                "max_s21_db": metrics["max_s21_db"],
+                "gain_dbi": float(GAIN_DBI),
+                "min_s11_db": metrics["min_s11_db"],
+                "f_res_ghz": metrics["f_res_ghz"],
+            })
 
     if not rows_out:
+        s12_avail = [p.name for p in S12_FILES if p.exists()]
+        s22_avail = [p.name for p in S22_FILES if p.exists()]
         raise RuntimeError(
-            f"No matching runs found. Checked {s11_main}/{s21_main} "
-            f"(also available: S12={s12_alt.exists()}, S22={s22_alt.exists()})."
+            f"No matching runs found in S11_FILES={S11_FILES} / S21_FILES={S21_FILES} "
+            f"(available S12={s12_avail}, S22={s22_avail})."
         )
 
     if skipped_runs:
@@ -249,6 +329,7 @@ def main() -> None:
         raise ValueError("Generated DataFrame contains NaN values.")
 
     df.to_csv(OUT_CSV, index=False)
+    print(f"Loaded {len(df)} run(s) -> {OUT_CSV}")
     print(df.to_string(index=False))
 
 
