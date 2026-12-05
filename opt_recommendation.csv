@@ -1,2 +1,2 @@
 optimizer,il,lp,sw,pred_min_s11_db,pred_max_s21_db,pred_f_res_ghz,pred_bw_ghz,pred_gain_dbi,loss
-GP-BO (BoTorch),4.1836,13.1475,6.0372,-40.4875,-28.7446,5.6663,0.0599,3.969,-5.9887
+DiffEvolution (SciPy),4.1863,13.0376,6.0722,-41.3648,-28.5729,5.6995,0.0608,3.9659,-6.0695

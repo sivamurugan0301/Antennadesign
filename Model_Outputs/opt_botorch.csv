@@ -1,2 +1,2 @@
 optimizer,il,lp,sw,pred_min_s11_db,pred_max_s21_db,pred_f_res_ghz,pred_bw_ghz,pred_gain_dbi,loss
-GWO (mealpy),4.3999,13.0433,6.0315,-36.329,-28.8122,5.6835,0.06,3.969,47.8698
+GP-BO (BoTorch),4.2027,13.1229,6.0467,-41.932,-28.7685,5.6715,0.0592,3.9659,-5.998
