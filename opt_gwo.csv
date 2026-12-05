@@ -1,0 +1,2 @@
+optimizer,il,lp,sw,pred_min_s11_db,pred_max_s21_db,pred_f_res_ghz,pred_bw_ghz,pred_gain_dbi,loss
+GWO (mealpy),4.3415,12.9183,6.1284,-33.5445,-28.7707,5.712,0.0602,3.969,160.6457

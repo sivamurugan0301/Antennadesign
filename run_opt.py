@@ -26,6 +26,13 @@ warnings.filterwarnings("ignore")
 
 CSV_PATH = Path("cst_5p7ghz_mimo_sweep.csv")
 OUT_CSV = Path("opt_recommendation.csv")
+COMBINED_CSV = Path("opt_combined.csv")
+PER_OPT_FILES = {
+    "NSGA-II (pymoo)": Path("opt_nsga2.csv"),
+    "DiffEvolution (SciPy)": Path("opt_de.csv"),
+    "GWO (mealpy)": Path("opt_gwo.csv"),
+    "GP-BO (BoTorch)": Path("opt_botorch.csv"),
+}
 
 PARAM_COLS = ["il", "lp", "sw"]
 TARGET_COLS = ["bw_ghz", "max_s21_db", "gain_dbi", "min_s11_db", "f_res_ghz"]
@@ -141,6 +148,20 @@ def main() -> None:
             "loss": round(loss_val, 4),
         }
 
+    def save_and_print_individual(step_label: str, opt_name: str, x: np.ndarray, extra_note: str = "") -> dict[str, float | str]:
+        row = format_result(opt_name, x)
+        out_path = PER_OPT_FILES[opt_name]
+        opt_df = pd.DataFrame([row])
+        opt_df.to_csv(out_path, index=False)
+        print(f"\n--- {step_label}: {opt_name} ---")
+        if extra_note:
+            print(extra_note)
+        print(opt_df.to_string(index=False))
+        print(f"Saved -> {out_path}")
+        return row
+
+    summary_rows: list[dict[str, float | str]] = []
+
     # A. pymoo (NSGA-II)
     class AntennaProblem(Problem):
         def __init__(self):
@@ -172,7 +193,14 @@ def main() -> None:
     nsga_cands = res_nsga.X if res_nsga.X is not None else res_nsga.pop.get("X")
     nsga_cands = np.atleast_2d(nsga_cands)
     nsga_best_x = min(nsga_cands, key=scalar_loss)
-    print("[OK] pymoo (NSGA-II) completed.")
+    summary_rows.append(
+        save_and_print_individual(
+            "[1/4]",
+            "NSGA-II (pymoo)",
+            nsga_best_x,
+            extra_note=f"Pareto candidates evaluated: {len(nsga_cands)} (showing lowest-loss candidate)",
+        )
+    )
 
     # B. Differential Evolution (SciPy)
     res_de = differential_evolution(
@@ -183,7 +211,9 @@ def main() -> None:
         seed=42,
         polish=True,
     )
-    print("[OK] SciPy Differential Evolution completed.")
+    summary_rows.append(
+        save_and_print_individual("[2/4]", "DiffEvolution (SciPy)", res_de.x)
+    )
 
     # C. Grey Wolf Optimizer (mealpy)
     gwo_problem = {
@@ -193,7 +223,9 @@ def main() -> None:
         "log_to": None,
     }
     res_gwo = GWO.OriginalGWO(epoch=20, pop_size=12).solve(gwo_problem, seed=42)
-    print("[OK] mealpy GWO completed.")
+    summary_rows.append(
+        save_and_print_individual("[3/4]", "GWO (mealpy)", res_gwo.solution)
+    )
 
     # D. BoTorch (GP Bayesian Optimization)
     torch.manual_seed(42)
@@ -231,23 +263,23 @@ def main() -> None:
 
     best_bo_idx = int(torch.argmax(train_y))
     best_bo_x = BOUNDS[:, 0] + train_u[best_bo_idx].detach().cpu().numpy() * span
-    print("[OK] BoTorch GP-BO completed.")
+    summary_rows.append(
+        save_and_print_individual("[4/4]", "GP-BO (BoTorch)", best_bo_x)
+    )
 
-    summary_rows = [
-        format_result("NSGA-II (pymoo)", nsga_best_x),
-        format_result("DiffEvolution (SciPy)", res_de.x),
-        format_result("GWO (mealpy)", res_gwo.solution),
-        format_result("GP-BO (BoTorch)", best_bo_x),
-    ]
+    # Combined summary across all 4 optimizers + final best recommendation
     summary_df = pd.DataFrame(summary_rows).sort_values("loss").reset_index(drop=True)
+    summary_df.to_csv(COMBINED_CSV, index=False)
 
-    print("\nOptimizer Comparison (sorted by lowest loss):")
+    print("\n=== Combined Output (All 4 Optimizers, sorted by lowest loss) ===")
     print(summary_df.to_string(index=False))
+    print(f"Saved -> {COMBINED_CSV}")
 
-    best_row = summary_df.drop(columns=["optimizer"]).iloc[[0]]
+    best_row = summary_df.iloc[[0]]
     best_row.to_csv(OUT_CSV, index=False)
-    print(f"\nBest overall recommendation ({summary_df.iloc[0]['optimizer']}) saved to {OUT_CSV}:")
+    print(f"\n=== Final Best Recommendation ({summary_df.iloc[0]['optimizer']}) ===")
     print(best_row.to_string(index=False))
+    print(f"Saved -> {OUT_CSV}")
 
 
 if __name__ == "__main__":
