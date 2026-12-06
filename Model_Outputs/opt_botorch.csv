@@ -1,2 +1,2 @@
 optimizer,il,lp,sw,wp,pred_min_s11_db,pred_max_s21_db,pred_f_res_ghz,pred_bw_ghz,pred_gain_dbi,loss
-GP-BO (BoTorch),3.95,13.5,5.7227,12.6,-23.4679,-29.5742,5.6797,0.0603,3.9425,1087.2474
+GP-BO (BoTorch),4.1584,13.149,6.0275,13.1783,-39.6091,-28.5544,5.651,0.0626,3.9268,-5.2702

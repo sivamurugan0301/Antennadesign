@@ -12,7 +12,7 @@ from pymoo.algorithms.moo.nsga2 import NSGA2
 from pymoo.core.problem import Problem
 from pymoo.optimize import minimize as pymoo_minimize
 
-from scipy.optimize import differential_evolution
+from scipy.optimize import differential_evolution, minimize as scipy_minimize
 from mealpy import FloatVar, GWO
 
 from botorch.acquisition import qLogExpectedImprovement
@@ -50,6 +50,7 @@ TARGET_F_GHZ = 5.70
 TARGET_S11_DB = -40.0
 TARGET_S21_DB = -25.0
 MIN_NOVELTY_DIST = 0.02  # Minimum normalized Euclidean distance from already-simulated CST rows
+UNCERTAINTY_BETA = 0.5   # Conservative std penalty on S11 to avoid unreliable extrapolations
 
 
 def load_dataset(csv_path: Path) -> pd.DataFrame:
@@ -93,12 +94,8 @@ def main() -> None:
     df = load_dataset(CSV_PATH)
     X_raw = df[PARAM_COLS].to_numpy(dtype=float)
     Y_raw = df[TARGET_COLS].to_numpy(dtype=float)
-    span = BOUNDS[:, 1] - BOUNDS[:, 0]
-    norm_lo = np.minimum(BOUNDS[:, 0], X_raw.min(axis=0))
-    norm_hi = np.maximum(BOUNDS[:, 1], X_raw.max(axis=0))
-    norm_span = norm_hi - norm_lo
 
-    # Identify current best verified CST simulation
+    # Identify current best verified CST simulation across all rows
     actual_losses = np.array([
         compute_loss_from_metrics(row[0], row[1], row[2], row[3], row[4])
         for row in Y_raw
@@ -123,10 +120,20 @@ def main() -> None:
     print(current_best_df.to_string(index=False))
     print(f"Saved -> {CURRENT_BEST_CSV}")
 
+    # Filter out extreme non-resonant outliers (min_s11_db > -10 dB) before fitting GP lengthscales
+    in_band_mask = df["min_s11_db"] <= -10.0
+    df_fit = df[in_band_mask].reset_index(drop=True) if int(in_band_mask.sum()) >= 5 else df
+    X_fit = df_fit[PARAM_COLS].to_numpy(dtype=float)
+    Y_fit = df_fit[TARGET_COLS].to_numpy(dtype=float)
+
+    norm_lo = np.minimum(BOUNDS[:, 0], X_fit.min(axis=0))
+    norm_hi = np.maximum(BOUNDS[:, 1], X_fit.max(axis=0))
+    norm_span = norm_hi - norm_lo
+
     # Fit tree surrogates (diagnostics) and smooth Gaussian Process surrogates (optimization)
-    scaler_x = StandardScaler().fit(X_raw)
-    X_scaled = scaler_x.transform(X_raw)
-    _rf_model = RandomForestRegressor(n_estimators=100, random_state=42).fit(X_scaled, Y_raw)
+    scaler_x = StandardScaler().fit(X_fit)
+    X_scaled = scaler_x.transform(X_fit)
+    _rf_model = RandomForestRegressor(n_estimators=100, random_state=42).fit(X_scaled, Y_fit)
     _gbr_model = MultiOutputRegressor(
         GradientBoostingRegressor(
             n_estimators=100,
@@ -134,49 +141,63 @@ def main() -> None:
             max_depth=3,
             random_state=42,
         )
-    ).fit(X_scaled, Y_raw)
+    ).fit(X_scaled, Y_fit)
 
-    U_train = torch.tensor((X_raw - norm_lo) / norm_span, dtype=torch.double)
+    U_train = torch.tensor((X_fit - norm_lo) / norm_span, dtype=torch.double)
     gp_models: dict[str, SingleTaskGP] = {}
     for col_idx, col_name in enumerate(TARGET_COLS):
-        y_col = torch.tensor(Y_raw[:, col_idx : col_idx + 1], dtype=torch.double)
+        y_col = torch.tensor(Y_fit[:, col_idx : col_idx + 1], dtype=torch.double)
         gp = SingleTaskGP(U_train, y_col, outcome_transform=Standardize(m=1))
         mll = ExactMarginalLogLikelihood(gp.likelihood, gp)
         fit_gpytorch_mll(mll)
         gp_models[col_name] = gp
 
-    print(f"\n[OK] Surrogates (RandomForest, GradientBoosting & Smooth GP) fit on {len(df)} CST rows.")
+    print(
+        f"\n[OK] Surrogates (RandomForest, GradientBoosting & Smooth GP) fit on "
+        f"{len(df_fit)} in-band CST rows ({len(df)} total)."
+    )
 
     def min_dist_to_simulated(X_pop: np.ndarray) -> np.ndarray:
         X_arr = np.atleast_2d(np.asarray(X_pop, dtype=float))
-        diffs = (X_arr[:, None, :] - X_raw[None, :, :]) / span
+        diffs = (X_arr[:, None, :] - X_raw[None, :, :]) / norm_span
         return np.min(np.linalg.norm(diffs, axis=2), axis=1)
 
-    def predict_batch(X_pop: np.ndarray) -> np.ndarray:
+    def predict_batch_with_std(X_pop: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         X_arr = np.atleast_2d(np.asarray(X_pop, dtype=float))
         X_clipped = np.clip(X_arr, BOUNDS[:, 0], BOUNDS[:, 1])
         U_in = torch.tensor((X_clipped - norm_lo) / norm_span, dtype=torch.double)
+        means = []
+        stds = []
         with torch.no_grad():
-            cols = [
-                gp_models[col].posterior(U_in).mean.squeeze(-1).numpy()
-                for col in TARGET_COLS
-            ]
-        return np.column_stack(cols)
+            for col in TARGET_COLS:
+                post = gp_models[col].posterior(U_in)
+                means.append(post.mean.squeeze(-1).numpy())
+                stds.append(post.variance.clamp_min(0.0).sqrt().squeeze(-1).numpy())
+        return np.column_stack(means), np.column_stack(stds)
 
-    def predict_dict(x: np.ndarray) -> dict[str, float]:
-        vals = predict_batch(np.asarray(x, dtype=float).reshape(1, -1))[0]
-        return {col: float(val) for col, val in zip(TARGET_COLS, vals)}
+    def predict_batch(X_pop: np.ndarray) -> np.ndarray:
+        means, _ = predict_batch_with_std(X_pop)
+        return means
 
-    def scalar_loss(x: np.ndarray, penalize_repeats: bool = True) -> float:
+    def predict_dict(x: np.ndarray) -> tuple[dict[str, float], dict[str, float]]:
+        means, stds = predict_batch_with_std(np.asarray(x, dtype=float).reshape(1, -1))
+        m_dict = {col: float(val) for col, val in zip(TARGET_COLS, means[0])}
+        s_dict = {col: float(val) for col, val in zip(TARGET_COLS, stds[0])}
+        return m_dict, s_dict
+
+    def scalar_loss(x: np.ndarray, penalize_repeats: bool = True, conservative: bool = True) -> float:
         x_clip = np.clip(np.asarray(x, dtype=float), BOUNDS[:, 0], BOUNDS[:, 1])
-        m = predict_dict(x_clip)
+        m, s = predict_dict(x_clip)
+        s11_eval = m["min_s11_db"] + (UNCERTAINTY_BETA * s["min_s11_db"] if conservative else 0.0)
         loss_val = compute_loss_from_metrics(
             bw_ghz=m["bw_ghz"],
             max_s21_db=m["max_s21_db"],
             gain_dbi=m["gain_dbi"],
-            min_s11_db=m["min_s11_db"],
+            min_s11_db=s11_eval,
             f_res_ghz=m["f_res_ghz"],
         )
+        if conservative:
+            loss_val += 0.05 * s["min_s11_db"]
         if penalize_repeats:
             d = float(min_dist_to_simulated(x_clip.reshape(1, -1))[0])
             if d < MIN_NOVELTY_DIST:
@@ -185,7 +206,7 @@ def main() -> None:
 
     def format_result(name: str, x: np.ndarray) -> dict[str, float | str]:
         x_clip = np.clip(np.asarray(x, dtype=float), BOUNDS[:, 0], BOUNDS[:, 1])
-        m = predict_dict(x_clip)
+        m, _ = predict_dict(x_clip)
         loss_val = compute_loss_from_metrics(
             bw_ghz=m["bw_ghz"],
             max_s21_db=m["max_s21_db"],
@@ -238,24 +259,25 @@ def main() -> None:
             )
 
         def _evaluate(self, X_pop, out, *args, **kwargs):
-            preds = predict_batch(X_pop)
+            preds, stds = predict_batch_with_std(X_pop)
             bw = preds[:, 0]
             s21 = preds[:, 1]
             s11 = preds[:, 3]
+            s11_cons = s11 + UNCERTAINTY_BETA * stds[:, 3]
             f_res = preds[:, 4]
             dists = min_dist_to_simulated(X_pop)
-            out["F"] = np.column_stack([-bw, s11, np.abs(f_res - TARGET_F_GHZ)])
-            # Feasible when min_s11_db <= -15 dB, max_s21_db <= -25 dB, and point is new
+            out["F"] = np.column_stack([-bw, s11_cons, np.abs(f_res - TARGET_F_GHZ)])
+            # Feasible when conservative min_s11_db <= -15 dB, max_s21_db <= -25 dB, and point is new
             out["G"] = np.column_stack([
-                s11 - (-15.0),
+                s11_cons - (-15.0),
                 s21 - TARGET_S21_DB,
                 MIN_NOVELTY_DIST - dists,
             ])
 
     res_nsga = pymoo_minimize(
         AntennaProblem(),
-        NSGA2(pop_size=30),
-        termination=("n_eval", 450),
+        NSGA2(pop_size=40),
+        termination=("n_eval", 800),
         seed=42,
         verbose=False,
     )
@@ -271,17 +293,39 @@ def main() -> None:
         )
     )
 
-    # B. Differential Evolution (SciPy)
+    # B. Differential Evolution (SciPy) with basin-seeded initial population & polish
+    rng_de = np.random.default_rng(42)
+    top_indices = np.argsort(actual_losses)[:3]
+    seed_pts = []
+    for ti in top_indices:
+        center = X_raw[ti]
+        for _ in range(5):
+            jitter = rng_de.normal(0.0, 0.04 * (BOUNDS[:, 1] - BOUNDS[:, 0]))
+            seed_pts.append(np.clip(center + jitter, BOUNDS[:, 0], BOUNDS[:, 1]))
+    rand_pts = rng_de.uniform(BOUNDS[:, 0], BOUNDS[:, 1], size=(35, len(PARAM_COLS)))
+    de_init = np.vstack([seed_pts, rand_pts])
+
     res_de = differential_evolution(
         lambda x: scalar_loss(x, penalize_repeats=True),
         bounds=[(float(lo), float(hi)) for lo, hi in BOUNDS],
-        maxiter=30,
-        popsize=10,
+        init=de_init,
+        maxiter=40,
         seed=42,
         polish=True,
     )
+    de_best_x = res_de.x
+    de_polish = scipy_minimize(
+        lambda x: scalar_loss(x, penalize_repeats=True),
+        x0=de_best_x,
+        method="Powell",
+        bounds=[(float(lo), float(hi)) for lo, hi in BOUNDS],
+        options={"maxiter": 60},
+    )
+    if de_polish.fun < scalar_loss(de_best_x, penalize_repeats=True):
+        de_best_x = np.clip(de_polish.x, BOUNDS[:, 0], BOUNDS[:, 1])
+
     summary_rows.append(
-        save_and_print_individual("[2/4]", "DiffEvolution (SciPy)", res_de.x)
+        save_and_print_individual("[2/4]", "DiffEvolution (SciPy)", de_best_x)
     )
 
     # C. Grey Wolf Optimizer (mealpy)
@@ -299,8 +343,12 @@ def main() -> None:
     # D. BoTorch (GP Bayesian Optimization) - select best NEW unsimulated candidate
     torch.manual_seed(42)
     tkwargs = {"dtype": torch.double}
+    fit_losses = np.array([
+        compute_loss_from_metrics(row[0], row[1], row[2], row[3], row[4])
+        for row in Y_fit
+    ])
     train_u = U_train.clone()
-    train_y = torch.tensor([[-val] for val in actual_losses], **tkwargs)
+    train_y = torch.tensor([[-val] for val in fit_losses], **tkwargs)
     search_u_bounds = torch.stack([
         torch.tensor((BOUNDS[:, 0] - norm_lo) / norm_span, **tkwargs),
         torch.tensor((BOUNDS[:, 1] - norm_lo) / norm_span, **tkwargs),

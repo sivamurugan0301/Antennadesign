@@ -1,2 +1,2 @@
 optimizer,il,lp,sw,wp,pred_min_s11_db,pred_max_s21_db,pred_f_res_ghz,pred_bw_ghz,pred_gain_dbi,loss
-DiffEvolution (SciPy),4.1872,13.1512,5.8645,13.1024,-39.9988,-28.8065,5.6888,0.0586,3.9796,-6.0623
+DiffEvolution (SciPy),4.1835,13.1506,6.0339,12.7776,-41.114,-29.398,5.6983,0.0643,3.9258,-6.0138
