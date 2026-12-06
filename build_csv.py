@@ -18,6 +18,10 @@ COMBINED_S_FILES = {
     "S22": BASE_DIR / "S22.txt",
 }
 
+# Optional manual parameters for folders exported without '#Parameters = {...}' (e.g., DATA7)
+# Example: FOLDER_PARAMS = {"DATA7": {"il": 4.18, "lp": 13.02, "sw": 6.04, "wp": 13.02}}
+FOLDER_PARAMS: dict[str, dict[str, float]] = {}
+
 # Fallback run table (used only if CST exports lack '#Parameters = {...}' headers)
 RUNS = [
     {"run": 1, "il": 4.18, "lp": 13.06, "sw": 6.00, "gain_dbi": DEFAULT_DATA_GAIN_DBI},
@@ -97,6 +101,8 @@ def load_cst_blocks(filepath: Path) -> list[dict]:
 
             if stripped.startswith(("#", "/", "!", "Freq", "f")):
                 if "Frequency" in stripped:
+                    if current_rows:
+                        flush_block()
                     label_match = _RUN_LABEL_RE.search(stripped)
                     if label_match:
                         current_label = label_match.group(1)
@@ -263,7 +269,27 @@ def sync_combined_cst_files() -> dict[tuple[float, float, float, float], float]:
             if sp_file is None:
                 continue
             text = sp_file.read_text(encoding="utf-8", errors="ignore")
-            for key, block_text in _split_raw_cst_blocks(text):
+            raw_blocks = _split_raw_cst_blocks(text)
+            if folder.name in FOLDER_PARAMS:
+                fp = FOLDER_PARAMS[folder.name]
+                wp_val = fp.get("wp", fp["lp"])
+                injected_hdr = f"#Parameters = {{il={fp['il']}; lp={fp['lp']}; sw={fp['sw']}; wp={wp_val}}}"
+                updated_blocks: list[tuple[tuple, str]] = []
+                for key, block_text in raw_blocks:
+                    if key[0] == "raw":
+                        new_text = f"{injected_hdr}\n{block_text}"
+                        new_key = ("params", round(fp["il"], 4), round(fp["lp"], 4), round(fp["sw"], 4), round(wp_val, 4))
+                        updated_blocks.append((new_key, new_text))
+                    else:
+                        updated_blocks.append((key, block_text))
+                raw_blocks = updated_blocks
+            elif sp == "S11" and any(k[0] == "raw" for k, _ in raw_blocks):
+                print(
+                    f"Warning: {folder.name}/{sp_file.name} has no '#Parameters = {{...}}' header; "
+                    f"add it in CST export or set FOLDER_PARAMS['{folder.name}'] in build_csv.py to include it in training."
+                )
+
+            for key, block_text in raw_blocks:
                 if key not in seen_by_sp[sp]:
                     seen_by_sp[sp].add(key)
                     merged_by_sp[sp].append(block_text)
@@ -363,9 +389,20 @@ def main() -> None:
     )
 
     rows_out: list[dict[str, float]] = []
-    if all(_has_il_lp_sw(b) for b in s11_blocks) and all(_has_il_lp_sw(b) for b in s21_blocks):
+    if any(_has_il_lp_sw(b) for b in s11_blocks) and any(_has_il_lp_sw(b) for b in s21_blocks):
         seen_keys: set[tuple[float, float, float, float]] = set()
-        for b11 in s11_blocks:
+        for idx, b11 in enumerate(s11_blocks, 1):
+            if not _has_il_lp_sw(b11):
+                if idx - 1 < len(s21_blocks) and not _has_il_lp_sw(s21_blocks[idx - 1]):
+                    m_skip = compute_curve_metrics(
+                        b11["freqs"], b11["db"],
+                        s21_blocks[idx - 1]["freqs"], s21_blocks[idx - 1]["db"],
+                        f_min=5.2, f_max=6.2,
+                    )
+                    print(f"Skipping unparameterized block #{idx} (metrics: {m_skip})")
+                else:
+                    print(f"Skipping unparameterized S11 block #{idx} (missing il/lp/sw).")
+                continue
             p = b11["params"]
             il, lp, sw = float(p["il"]), float(p["lp"]), float(p["sw"])
             wp = float(p["wp"]) if "wp" in p else lp

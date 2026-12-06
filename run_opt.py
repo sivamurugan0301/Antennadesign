@@ -106,7 +106,7 @@ def main() -> None:
     best_cst_idx = int(np.argmin(actual_losses))
     best_cst_row = df.iloc[best_cst_idx]
     current_best_df = pd.DataFrame([{
-        "source": f"CST Run #{best_cst_idx + 1}",
+        "runs": int(len(df)),
         "il": round(float(best_cst_row["il"]), 4),
         "lp": round(float(best_cst_row["lp"]), 4),
         "sw": round(float(best_cst_row["sw"]), 4),
