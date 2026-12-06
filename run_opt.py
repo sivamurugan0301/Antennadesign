@@ -36,12 +36,13 @@ PER_OPT_FILES = {
     "GP-BO (BoTorch)": MODEL_OUTPUTS_DIR / "opt_botorch.csv",
 }
 
-PARAM_COLS = ["il", "lp", "sw"]
+PARAM_COLS = ["il", "lp", "sw", "wp"]
 TARGET_COLS = ["bw_ghz", "max_s21_db", "gain_dbi", "min_s11_db", "f_res_ghz"]
 BOUNDS = np.array([
-    [3.95, 4.40],   # il
-    [12.60, 13.50], # lp
-    [5.50, 6.50],   # sw
+    [3.95, 4.40],    # il
+    [12.60, 13.50],  # lp
+    [5.50, 6.50],    # sw
+    [12.60, 15.00],  # wp
 ], dtype=float)
 
 # Design targets
@@ -93,6 +94,9 @@ def main() -> None:
     X_raw = df[PARAM_COLS].to_numpy(dtype=float)
     Y_raw = df[TARGET_COLS].to_numpy(dtype=float)
     span = BOUNDS[:, 1] - BOUNDS[:, 0]
+    norm_lo = np.minimum(BOUNDS[:, 0], X_raw.min(axis=0))
+    norm_hi = np.maximum(BOUNDS[:, 1], X_raw.max(axis=0))
+    norm_span = norm_hi - norm_lo
 
     # Identify current best verified CST simulation
     actual_losses = np.array([
@@ -106,6 +110,7 @@ def main() -> None:
         "il": round(float(best_cst_row["il"]), 4),
         "lp": round(float(best_cst_row["lp"]), 4),
         "sw": round(float(best_cst_row["sw"]), 4),
+        "wp": round(float(best_cst_row["wp"]), 4),
         "min_s11_db": round(float(best_cst_row["min_s11_db"]), 4),
         "max_s21_db": round(float(best_cst_row["max_s21_db"]), 4),
         "f_res_ghz": round(float(best_cst_row["f_res_ghz"]), 4),
@@ -131,7 +136,7 @@ def main() -> None:
         )
     ).fit(X_scaled, Y_raw)
 
-    U_train = torch.tensor((X_raw - BOUNDS[:, 0]) / span, dtype=torch.double)
+    U_train = torch.tensor((X_raw - norm_lo) / norm_span, dtype=torch.double)
     gp_models: dict[str, SingleTaskGP] = {}
     for col_idx, col_name in enumerate(TARGET_COLS):
         y_col = torch.tensor(Y_raw[:, col_idx : col_idx + 1], dtype=torch.double)
@@ -150,7 +155,7 @@ def main() -> None:
     def predict_batch(X_pop: np.ndarray) -> np.ndarray:
         X_arr = np.atleast_2d(np.asarray(X_pop, dtype=float))
         X_clipped = np.clip(X_arr, BOUNDS[:, 0], BOUNDS[:, 1])
-        U_in = torch.tensor((X_clipped - BOUNDS[:, 0]) / span, dtype=torch.double)
+        U_in = torch.tensor((X_clipped - norm_lo) / norm_span, dtype=torch.double)
         with torch.no_grad():
             cols = [
                 gp_models[col].posterior(U_in).mean.squeeze(-1).numpy()
@@ -193,6 +198,7 @@ def main() -> None:
             "il": round(float(x_clip[0]), 4),
             "lp": round(float(x_clip[1]), 4),
             "sw": round(float(x_clip[2]), 4),
+            "wp": round(float(x_clip[3]), 4),
             "pred_min_s11_db": round(m["min_s11_db"], 4),
             "pred_max_s21_db": round(m["max_s21_db"], 4),
             "pred_f_res_ghz": round(m["f_res_ghz"], 4),
@@ -295,9 +301,9 @@ def main() -> None:
     tkwargs = {"dtype": torch.double}
     train_u = U_train.clone()
     train_y = torch.tensor([[-val] for val in actual_losses], **tkwargs)
-    unit_bounds = torch.stack([
-        torch.zeros(len(PARAM_COLS), **tkwargs),
-        torch.ones(len(PARAM_COLS), **tkwargs),
+    search_u_bounds = torch.stack([
+        torch.tensor((BOUNDS[:, 0] - norm_lo) / norm_span, **tkwargs),
+        torch.tensor((BOUNDS[:, 1] - norm_lo) / norm_span, **tkwargs),
     ])
 
     new_candidates: list[np.ndarray] = []
@@ -308,12 +314,12 @@ def main() -> None:
         acqf = qLogExpectedImprovement(model=gp, best_f=train_y.max())
         cand_u, _ = optimize_acqf(
             acqf,
-            bounds=unit_bounds,
+            bounds=search_u_bounds,
             q=1,
             num_restarts=5,
             raw_samples=64,
         )
-        cand_x = BOUNDS[:, 0] + cand_u.squeeze(0).detach().cpu().numpy() * span
+        cand_x = norm_lo + cand_u.squeeze(0).detach().cpu().numpy() * norm_span
         if float(min_dist_to_simulated(cand_x.reshape(1, -1))[0]) >= MIN_NOVELTY_DIST:
             new_candidates.append(cand_x)
         cand_y = torch.tensor([[-scalar_loss(cand_x, penalize_repeats=False)]], **tkwargs)

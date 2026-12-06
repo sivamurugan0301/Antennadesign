@@ -8,7 +8,7 @@ BASE_DIR = Path(".")
 DATA_DIR = BASE_DIR / "DATA"
 OUT_CSV = BASE_DIR / "cst_5p7ghz_mimo_sweep.csv"
 DEFAULT_DATA_GAIN_DBI = 3.969
-CSV_COLUMNS = ["il", "lp", "sw", "bw_ghz", "max_s21_db", "gain_dbi", "min_s11_db", "f_res_ghz"]
+CSV_COLUMNS = ["il", "lp", "sw", "wp", "bw_ghz", "max_s21_db", "gain_dbi", "min_s11_db", "f_res_ghz"]
 
 # Combined output files generated in the workspace root (DATA + DATA1 + DATA2 + ...)
 COMBINED_S_FILES = {
@@ -182,7 +182,14 @@ def _split_raw_cst_blocks(text: str) -> list[tuple[tuple, str]]:
         if m:
             p = _parse_params_block(m.group(1))
             if "il" in p and "lp" in p and "sw" in p:
-                key: tuple = ("params", round(p["il"], 4), round(p["lp"], 4), round(p["sw"], 4))
+                wp_val = p["wp"] if "wp" in p else p["lp"]
+                key: tuple = (
+                    "params",
+                    round(p["il"], 4),
+                    round(p["lp"], 4),
+                    round(p["sw"], 4),
+                    round(wp_val, 4),
+                )
             else:
                 key = ("raw", block_text)
         else:
@@ -236,10 +243,10 @@ def _resolve_folder_gain(folder: Path) -> tuple[float, str]:
     return DEFAULT_DATA_GAIN_DBI, f"default ({DEFAULT_DATA_GAIN_DBI} dBi)"
 
 
-def sync_combined_cst_files() -> dict[tuple[float, float, float], float]:
+def sync_combined_cst_files() -> dict[tuple[float, float, float, float], float]:
     """Merge DATA, DATA1, ... folders into root S11.txt..S22.txt and map each run's gain_dbi."""
     folders = _discover_data_folders()
-    gain_by_key: dict[tuple[float, float, float], float] = {}
+    gain_by_key: dict[tuple[float, float, float, float], float] = {}
 
     if not folders:
         return gain_by_key
@@ -261,7 +268,7 @@ def sync_combined_cst_files() -> dict[tuple[float, float, float], float]:
                     seen_by_sp[sp].add(key)
                     merged_by_sp[sp].append(block_text)
                 if sp == "S11" and key[0] == "params":
-                    gain_by_key[(key[1], key[2], key[3])] = folder_gain
+                    gain_by_key[(key[1], key[2], key[3], key[4])] = folder_gain
 
     for sp, combined_path in COMBINED_S_FILES.items():
         if merged_by_sp[sp]:
@@ -282,15 +289,17 @@ def _has_il_lp_sw(block: dict) -> bool:
     return "il" in p and "lp" in p and "sw" in p
 
 
-def _find_matching_block(blocks: list[dict], il: float, lp: float, sw: float) -> dict | None:
+def _find_matching_block(blocks: list[dict], il: float, lp: float, sw: float, wp: float) -> dict | None:
     for b in blocks:
         if not _has_il_lp_sw(b):
             continue
         p = b["params"]
+        b_wp = float(p["wp"]) if "wp" in p else float(p["lp"])
         if (
             math.isclose(p["il"], il, abs_tol=1e-4)
             and math.isclose(p["lp"], lp, abs_tol=1e-4)
             and math.isclose(p["sw"], sw, abs_tol=1e-4)
+            and math.isclose(b_wp, wp, abs_tol=1e-4)
         ):
             return b
     return None
@@ -355,16 +364,17 @@ def main() -> None:
 
     rows_out: list[dict[str, float]] = []
     if all(_has_il_lp_sw(b) for b in s11_blocks) and all(_has_il_lp_sw(b) for b in s21_blocks):
-        seen_keys: set[tuple[float, float, float]] = set()
+        seen_keys: set[tuple[float, float, float, float]] = set()
         for b11 in s11_blocks:
             p = b11["params"]
             il, lp, sw = float(p["il"]), float(p["lp"]), float(p["sw"])
-            key = (round(il, 4), round(lp, 4), round(sw, 4))
+            wp = float(p["wp"]) if "wp" in p else lp
+            key = (round(il, 4), round(lp, 4), round(sw, 4), round(wp, 4))
             if key in seen_keys:
                 continue
-            b21 = _find_matching_block(s21_blocks, il, lp, sw)
+            b21 = _find_matching_block(s21_blocks, il, lp, sw, wp)
             if b21 is None:
-                print(f"Warning: no matching S21 block for (il={il}, lp={lp}, sw={sw}); skipping.")
+                print(f"Warning: no matching S21 block for (il={il}, lp={lp}, sw={sw}, wp={wp}); skipping.")
                 continue
             seen_keys.add(key)
             metrics = compute_curve_metrics(b11["freqs"], b11["db"], b21["freqs"], b21["db"], f_min=5.2, f_max=6.2)
@@ -373,6 +383,7 @@ def main() -> None:
                 "il": il,
                 "lp": lp,
                 "sw": sw,
+                "wp": wp,
                 "bw_ghz": metrics["bw_ghz"],
                 "max_s21_db": metrics["max_s21_db"],
                 "gain_dbi": float(run_gain),
@@ -392,6 +403,7 @@ def main() -> None:
                 "il": float(item["il"]),
                 "lp": float(item["lp"]),
                 "sw": float(item["sw"]),
+                "wp": float(item.get("wp", item["lp"])),
                 "bw_ghz": metrics["bw_ghz"],
                 "max_s21_db": metrics["max_s21_db"],
                 "gain_dbi": float(item["gain_dbi"]),
