@@ -1,2 +1,2 @@
 optimizer,il,lp,sw,wp,pred_min_s11_db,pred_max_s21_db,pred_f_res_ghz,pred_bw_ghz,pred_gain_dbi,loss
-NSGA-II (pymoo),4.1593,13.1825,6.0049,13.0377,-41.6906,-29.0013,5.671,0.0629,3.9475,-5.9764
+NSGA-II (pymoo),4.1661,13.1967,6.0939,12.6441,-40.4058,-29.573,5.6989,0.061,3.945,-6.0372
